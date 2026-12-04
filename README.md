@@ -119,6 +119,7 @@ claude-task-monitor --once          # TUI 없이 현재 목록을 표로 출력�
 | Bash | `toolUseResult.backgroundTaskId` 존재 | backgroundCwdHint, 같은 `tool_use_id`의 assistant `Bash` 호출(command, description) |
 
 | Agent(조기 감지) | `subagents/agent-<id>.meta.json`의 `requestShape == "background"` + 전사 파일 | description, agentType, model 별칭, toolUseId, 첫 레코드 시각·cwd |
+| Bash(조기 감지) | `tasks/b<id>.output` 파일이 있고 생성 후 3초 이상 지남(1초마다 탐색) | 파일 생성 시각(=시작 시각), 세션 cwd의 프로젝트 이름 |
 
 Claude Code의 REPL(코드 모드) 세션에서는 `isVirtual`/`turnCompanion` 레코드가 **eval(turn) 종료 시점**에야 기록되므로,
 eval이 실행되는 동안에는 `async_launched` 결과가 세션 파일에 없습니다. 그래서 Agent는 시작 즉시 생기는
@@ -204,8 +205,11 @@ cargo build --release
 - 같은 Agent가 재개(resume)되어 다시 알림을 보내도 **최초 종료**만 반영합니다.
 - Bash 출력 파일 경로는 `<tmp-dir>/<프로젝트>/<세션>/tasks/<id>.output` 규칙으로 추정합니다. Claude Code가 다른 임시 디렉터리를
   쓰면 `--tmp-dir`로 지정해야 출력 미리보기와 출력 기반 활동 판정이 동작합니다.
-- REPL 모드 세션의 Background Bash는 시작 레코드(`backgroundTaskId`)가 해당 eval이 끝나야 기록되므로, 그 전까지는 목록에 나타나지 않고
-  시작 시각도 eval 종료 시각으로 표시될 수 있습니다(`tasks/*.output` 파일은 포그라운드 명령도 만들기 때문에 시작 근거로 쓰지 않습니다).
+- REPL 모드 세션의 Background Bash는 시작 레코드(`backgroundTaskId`)가 해당 eval이 끝나야 기록되므로, 그 전까지는
+  `tasks/<id>.output` 파일만으로 **임시 Task**(`(백그라운드 명령 · 로그 기록 대기)`)를 만들어 Running으로 보여 줍니다.
+  로그가 기록되면 실제 명령·설명으로 바뀌고, 시작 시각은 출력 파일 생성 시각을 유지합니다.
+  포그라운드 명령도 실행 중에는 출력 파일을 만들므로 생성 후 3초 미만인 파일은 무시하고, 로그 기록 없이 출력 파일이 삭제되면
+  (포그라운드 명령 종료) 임시 Task를 목록에서 지웁니다. 따라서 3초 넘게 걸리는 포그라운드 명령은 끝날 때까지 잠깐 보일 수 있습니다.
   시작 기록이 종료보다 늦으면 경과 시간은 `-`로 표시합니다.
 - `api-request-blob`, `poll_events` 기반 정보는 사용하지 않습니다.
 - 종료 Task가 보관 시간(`--keep-mins`)이나 보관 한도(`--max-finished`)로 제거되면, 이후 같은 Task의 중복 알림도 무시합니다.

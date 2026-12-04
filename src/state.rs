@@ -8,7 +8,7 @@
 //! - 종료 이벤트가 없는 Task는 활동 증거가 있을 때만 Running으로 본다.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::model::{Task, TaskKey, TaskKind, TaskStatus, UnknownReason};
 use crate::parser::{EndInfo, Event, StartInfo, ToolCall};
@@ -49,6 +49,24 @@ impl Default for Liveness {
     }
 }
 
+/// `tasks/{id}.output` 파일 관찰 결과.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputSeen {
+    /// 경로의 세션 디렉터리.
+    pub session: String,
+    pub task_id: String,
+    pub path: PathBuf,
+    /// 파일 생성 시각(없으면 수정 시각) epoch ms = 실제 시작 시각 근사.
+    pub created_ms: i64,
+}
+
+/// 출력 파일만 있는 Task를 보여주기 전 최소 경과 시간.
+/// 포그라운드 명령도 실행 중에는 출력 파일을 만들므로 짧은 명령은 걸러낸다.
+pub const PROVISIONAL_MIN_AGE_MS: i64 = 3000;
+
+/// 출력 파일만으로 감지된 Task의 설명(로그가 기록되면 실제 명령으로 바뀐다).
+pub const PROVISIONAL_TITLE: &str = "(백그라운드 명령 · 로그 기록 대기)";
+
 const MAX_CALLS: usize = 50_000;
 const MAX_EVICTED: usize = 10_000;
 
@@ -61,6 +79,8 @@ pub struct Store {
     session_activity: HashMap<String, i64>,
     /// Agent ID → (전사 파일 첫 레코드 시각, 마지막 레코드 시각)
     agent_activity: HashMap<String, (i64, i64)>,
+    /// 세션 → 프로젝트 이름(출력 파일로만 감지된 Task 표시용).
+    session_project: HashMap<String, String>,
     max_finished: usize,
     /// 종료(또는 Unknown) 후 이 시간(ms)이 지난 Task는 제외한다. None이면 제한 없음.
     keep_finished_ms: Option<i64>,
@@ -77,6 +97,7 @@ impl Store {
             evicted_order: VecDeque::new(),
             session_activity: HashMap::new(),
             agent_activity: HashMap::new(),
+            session_project: HashMap::new(),
             max_finished,
             keep_finished_ms: None,
             generation: 0,
@@ -139,6 +160,62 @@ impl Store {
         }
     }
 
+    /// 세션의 프로젝트 이름을 기록한다(이미 있으면 유지).
+    pub fn note_session_project(&mut self, session: &str, project: &str) {
+        if project.is_empty() || self.session_project.contains_key(session) {
+            return;
+        }
+        self.session_project
+            .insert(session.to_string(), project.to_string());
+        for t in self.tasks.values_mut() {
+            if t.provisional && t.project.is_none() && t.key.session == session {
+                t.project = Some(project.to_string());
+                self.generation += 1;
+            }
+        }
+    }
+
+    /// Task 출력 파일 관찰을 반영한다.
+    ///
+    /// - 이미 아는 Task: 파일 생성 시각으로 시작 시각을 보정한다(REPL 모드에서는 시작 레코드가
+    ///   turn 종료 시각으로 늦게 기록되어 경과 시간이 짧게 보인다).
+    /// - 모르는 Bash Task(`b…`): 로그가 기록되기 전이므로 임시(provisional) Running Task로 만든다.
+    ///   Agent는 `subagents/*.meta.json`으로 이미 감지하므로 만들지 않는다.
+    pub fn note_output(&mut self, o: OutputSeen, now_ms: i64) {
+        let key = self.resolve(&o.session, &o.task_id, None);
+        if self.evicted.contains(&key) {
+            return;
+        }
+        if let Some(task) = self.tasks.get_mut(&key) {
+            let mut changed = false;
+            if task.kind != TaskKind::Agent && task.started_at.is_none_or(|s| o.created_ms < s) {
+                task.started_at = Some(o.created_ms);
+                changed = true;
+            }
+            if !task.output_authoritative {
+                task.output_file = Some(o.path);
+                task.output_authoritative = true;
+                changed = true;
+            }
+            if changed {
+                self.generation += 1;
+            }
+            return;
+        }
+        if !o.task_id.starts_with('b') || now_ms - o.created_ms < PROVISIONAL_MIN_AGE_MS {
+            return;
+        }
+        let mut task = Task::new(key.clone(), TaskKind::Bash);
+        task.provisional = true;
+        task.description = Some(PROVISIONAL_TITLE.to_string());
+        task.started_at = Some(o.created_ms);
+        task.output_file = Some(o.path);
+        task.output_authoritative = true;
+        task.project = self.session_project.get(&o.session).cloned();
+        self.tasks.insert(key, task);
+        self.generation += 1;
+    }
+
     /// 이벤트 하나를 반영한다. `file_session`은 이벤트가 기록된 파일의 세션.
     pub fn apply(&mut self, ev: Event, file_session: &str) {
         match ev {
@@ -180,11 +257,24 @@ impl Store {
             .as_ref()
             .and_then(|t| self.calls.get(t))
             .cloned();
+        if let Some(p) = &s.project
+            && !self.session_project.contains_key(&s.session)
+        {
+            self.session_project.insert(s.session.clone(), p.clone());
+        }
         let task = self
             .tasks
             .entry(key.clone())
             .or_insert_with(|| Task::new(key.clone(), s.kind));
         task.kind = s.kind;
+        if task.provisional {
+            // 임시 Task의 추정값보다 로그 기록을 우선한다.
+            task.provisional = false;
+            task.description = None;
+            if s.project.is_some() {
+                task.project = s.project.clone();
+            }
+        }
         task.started_at = match (task.started_at, s.ts) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -232,6 +322,10 @@ impl Store {
             .or_insert_with(|| Task::new(key.clone(), kind));
         if task.kind == TaskKind::Unknown {
             task.kind = kind;
+        }
+        if task.provisional {
+            task.provisional = false;
+            task.description = None;
         }
         if e.from_notification {
             task.notification_count += 1;
@@ -299,6 +393,17 @@ impl Store {
 
     /// 종료 이벤트가 없는 Task의 생존 여부를 다시 판정하고 보관 한도를 적용한다.
     pub fn refresh(&mut self, now_ms: i64, live: Liveness, fs: &dyn FsProbe) {
+        // 출력 파일이 사라진 임시 Task는 포그라운드 명령(끝나면 출력 파일이 삭제됨)이었으므로 버린다.
+        let before = self.tasks.len();
+        self.tasks.retain(|_, t| {
+            !t.provisional
+                || t.output_file
+                    .as_deref()
+                    .is_some_and(|p| fs.mtime_ms(p).is_some())
+        });
+        if self.tasks.len() != before {
+            self.generation += 1;
+        }
         for task in self.tasks.values_mut() {
             if task.end_status.is_some() {
                 task.unknown_reason = None;
@@ -500,6 +605,60 @@ mod tests {
 
     fn key(s: &str, id: &str) -> TaskKey {
         TaskKey::new(s, id)
+    }
+
+    fn seen(sess: &str, id: &str, created: i64) -> OutputSeen {
+        OutputSeen {
+            session: sess.into(),
+            task_id: id.into(),
+            path: PathBuf::from(format!("/o/{id}.output")),
+            created_ms: created,
+        }
+    }
+
+    #[test]
+    fn output_file_alone_shows_running_bash() {
+        // REPL 모드: 로그 기록 전에는 출력 파일만 존재한다.
+        let mut st = Store::new(100);
+        st.note_session_project("s1", "proj");
+        // 막 생긴 파일(짧은 포그라운드 명령일 수 있음)은 아직 보이지 않는다.
+        st.note_output(seen("s1", "b1", 1000), 2000);
+        assert!(st.is_empty());
+        st.note_output(seen("s1", "b1", 1000), 5000);
+        // Agent 출력 파일은 meta.json으로 감지하므로 무시한다.
+        st.note_output(seen("s1", "a1", 1000), 5000);
+        let fs = FakeFs(HashMap::from([(PathBuf::from("/o/b1.output"), 1500)]));
+        st.refresh(5000, Liveness::default(), &fs);
+        assert_eq!(st.len(), 1);
+        let t = st.get(&key("s1", "b1")).unwrap();
+        assert!(t.provisional);
+        assert_eq!(t.status(), TaskStatus::Running);
+        assert_eq!(t.project.as_deref(), Some("proj"));
+        assert_eq!(t.elapsed_ms(5000), Some(4000));
+        assert_eq!(t.title(), PROVISIONAL_TITLE);
+
+        // turn 종료 후 늦게 기록된 시작 레코드와 병합되고, 시작 시각은 파일 생성 시각을 유지한다.
+        st.apply(start(TaskKind::Bash, "s1", "b1", "tu1", 9000), "s1");
+        let t = st.get(&key("s1", "b1")).unwrap();
+        assert!(!t.provisional);
+        assert_eq!(t.started_at, Some(1000));
+        assert_eq!(t.description.as_deref(), Some("desc b1"));
+    }
+
+    #[test]
+    fn provisional_dropped_when_output_deleted() {
+        // 포그라운드 명령도 출력 파일을 만들지만 끝나면 삭제된다.
+        let mut st = Store::new(100);
+        st.note_output(seen("s1", "b1", 1000), 5000);
+        assert_eq!(st.len(), 1);
+        st.refresh(6000, Liveness::default(), &FakeFs(HashMap::new()));
+        assert!(st.is_empty());
+        // 로그로 확인된 Task는 출력 파일이 없어도 제거하지 않는다.
+        st.apply(start(TaskKind::Bash, "s1", "b2", "tu2", 1000), "s1");
+        st.note_output(seen("s1", "b2", 500), 5000);
+        assert_eq!(st.get(&key("s1", "b2")).unwrap().started_at, Some(500));
+        st.refresh(2000, Liveness::default(), &FakeFs(HashMap::new()));
+        assert_eq!(st.len(), 1);
     }
 
     #[test]

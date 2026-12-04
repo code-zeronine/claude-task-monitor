@@ -225,6 +225,17 @@ pub fn quick_timestamp(line: &str) -> Option<i64> {
     parse_ts(&rest[..end])
 }
 
+/// 라인 전체를 JSON 파싱하지 않고 첫 `"cwd":"..."` 값을 읽는다(세션 프로젝트 추정용).
+/// 이스케이프가 포함된 값은 신뢰할 수 없으므로 None.
+pub fn quick_cwd(line: &str) -> Option<&str> {
+    const KEY: &str = "\"cwd\":\"";
+    let start = line.find(KEY)? + KEY.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    let v = &rest[..end];
+    (!v.is_empty() && !v.contains('\\')).then_some(v)
+}
+
 /// RFC3339 타임스탬프 → epoch ms.
 pub fn parse_ts(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s)
@@ -440,6 +451,16 @@ mod tests {
         assert_eq!(quick_timestamp(l), parse_ts("2026-11-20T01:00:00Z"));
         assert_eq!(quick_timestamp("{\"a\":1}"), None);
         assert_eq!(quick_timestamp("{\"timestamp\":\"nope\"}"), None);
+    }
+
+    #[test]
+    fn quick_cwd_reads_value() {
+        assert_eq!(
+            quick_cwd(r#"{"type":"user","cwd":"/home/u/proj","x":1}"#),
+            Some("/home/u/proj")
+        );
+        assert_eq!(quick_cwd(r#"{"cwd":""}"#), None);
+        assert_eq!(quick_cwd(r#"{"a":1}"#), None);
     }
 
     #[test]

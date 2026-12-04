@@ -135,6 +135,10 @@ pub struct Task {
     pub live: bool,
     pub unknown_reason: Option<UnknownReason>,
     pub last_activity: Option<i64>,
+    /// 로그 기록 없이 출력 파일만으로 감지된 임시 Task인지.
+    /// REPL 모드에서는 Background Bash 시작이 turn 종료 시에야 JSONL에 기록되므로
+    /// 그 전까지는 `tasks/{id}.output` 파일로만 알 수 있다. 로그가 도착하면 해제된다.
+    pub provisional: bool,
 }
 
 impl Task {
@@ -162,6 +166,7 @@ impl Task {
             live: true,
             unknown_reason: None,
             last_activity: None,
+            provisional: false,
         }
     }
 

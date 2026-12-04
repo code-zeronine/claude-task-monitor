@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::parser::{LineContext, agent_meta_events, parse_line, quick_timestamp};
-use crate::state::Store;
+use crate::parser::{LineContext, agent_meta_events, parse_line, quick_cwd, quick_timestamp};
+use crate::state::{OutputSeen, Store};
 use crate::tailer::Tailer;
 
 /// 데이터 소스 설정.
@@ -28,7 +28,12 @@ struct Tracked {
     first_record: Option<(Option<i64>, Option<String>)>,
     /// meta.json 처리 완료 여부(메타가 아직 없으면 다음 변경 때 재시도).
     meta_done: bool,
+    /// 세션 프로젝트(cwd) 기록 완료 여부.
+    cwd_done: bool,
 }
+
+/// 출력 파일 재탐색 주기. 디렉터리 몇 단계만 훑으므로 가볍다.
+const OUTPUT_SCAN_MS: u128 = 1000;
 
 pub struct Monitor {
     cfg: SourceConfig,
@@ -38,6 +43,7 @@ pub struct Monitor {
     tx: mpsc::Sender<notify::Result<notify::Event>>,
     watcher: Option<RecommendedWatcher>,
     need_discover: bool,
+    last_output_scan: Option<std::time::Instant>,
     pub last_error: Option<String>,
 }
 
@@ -52,6 +58,7 @@ impl Monitor {
             tx,
             watcher: None,
             need_discover: true,
+            last_output_scan: None,
             last_error: None,
         };
         m.ensure_watcher();
@@ -151,6 +158,7 @@ impl Monitor {
                 Tracked {
                     tailer: Tailer::new(path.clone()),
                     meta_done: ctx.agent_id.is_none(),
+                    cwd_done: ctx.agent_id.is_some(),
                     ctx,
                     first_record: None,
                 },
@@ -176,8 +184,32 @@ impl Monitor {
         self.mark_grown();
     }
 
-    /// dirty 파일의 새 라인만 읽어 상태에 반영한다. 처리한 이벤트 수를 반환.
+    /// `{tmp_root}/{project}/{session}/tasks/*.output`을 훑어 상태에 반영한다.
+    ///
+    /// REPL 모드에서는 Background Bash의 시작 기록이 turn 종료 시에야 JSONL에 써지므로,
+    /// 시작 즉시 생기는 출력 파일이 실행 중임을 알 수 있는 유일한 흔적이다.
+    pub fn scan_outputs(&mut self, store: &mut Store) {
+        self.last_output_scan = Some(std::time::Instant::now());
+        let now = chrono::Utc::now().timestamp_millis();
+        for o in find_outputs(&self.cfg.tmp_root, self.cfg.cutoff_ms) {
+            store.note_output(o, now);
+        }
+    }
+
+    /// dirty 파일의 새 라인만 읽어 상태에 반영하고, 주기적으로 출력 파일을 훑는다.
+    /// 처리한 이벤트 수를 반환.
     pub fn process(&mut self, store: &mut Store) -> usize {
+        let count = self.process_logs(store);
+        if self
+            .last_output_scan
+            .is_none_or(|t| t.elapsed().as_millis() >= OUTPUT_SCAN_MS)
+        {
+            self.scan_outputs(store);
+        }
+        count
+    }
+
+    fn process_logs(&mut self, store: &mut Store) -> usize {
         if self.dirty.is_empty() {
             return 0;
         }
@@ -194,7 +226,16 @@ impl Monitor {
             let mut latest: Option<i64> = None;
             let want_first = ctx.agent_id.is_some() && tr.first_record.is_none();
             let mut first_record: Option<(Option<i64>, Option<String>)> = None;
+            let mut cwd_done = tr.cwd_done;
             let res = tr.tailer.read_new(|line| {
+                if !cwd_done
+                    && let Some(name) = quick_cwd(line)
+                        .and_then(|c| Path::new(c).file_name())
+                        .and_then(|n| n.to_str())
+                {
+                    store.note_session_project(&ctx.file_session, name);
+                    cwd_done = true;
+                }
                 if want_first && first_record.is_none() {
                     first_record = Some(first_record_info(line));
                 }
@@ -213,6 +254,7 @@ impl Monitor {
             });
             match res {
                 Ok(_) => {
+                    tr.cwd_done = cwd_done;
                     if first_record.is_some() {
                         tr.first_record = first_record;
                     }
@@ -248,6 +290,72 @@ impl Monitor {
         }
         count
     }
+}
+
+/// `{root}/{project}/{session}/tasks/*.output` 중 cutoff 이후 수정된 파일.
+pub fn find_outputs(root: &Path, cutoff_ms: i64) -> Vec<OutputSeen> {
+    let to_ms = |t: std::io::Result<std::time::SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+    };
+    let mut out = Vec::new();
+    for proj in read_dirs(root) {
+        for sess in read_dirs(&proj) {
+            let Some(session) = sess
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Ok(rd) = std::fs::read_dir(sess.join("tasks")) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "output") {
+                    continue;
+                }
+                let Some(task_id) = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Some(mtime) = to_ms(meta.modified()) else {
+                    continue;
+                };
+                if mtime < cutoff_ms {
+                    continue;
+                }
+                let created = to_ms(meta.created()).map_or(mtime, |c| c.min(mtime));
+                out.push(OutputSeen {
+                    session: session.clone(),
+                    task_id,
+                    path,
+                    created_ms: created,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// 하위 디렉터리 목록(심볼릭 링크 제외).
+fn read_dirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
 }
 
 /// 전사 파일 첫 레코드의 timestamp와 cwd.
