@@ -1,0 +1,20 @@
+/target
+
+# AI 도구 로컬 설정 (개인용, 커밋하지 않음)
+CLAUDE.local.md
+.claude/
+.mcp.local.json
+
+# GSD 계획 문서 (로컬에서만 관리)
+.planning/
+
+# 환경 변수와 비밀 정보
+.env
+.env.*
+
+# OS / 에디터
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
